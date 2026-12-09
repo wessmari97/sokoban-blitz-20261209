@@ -1,31 +1,44 @@
-"""Sokoban Blitz: exact minimum-push solver.
+"""Sokoban Blitz: exact minimum-push solver (A* version).
 
-For every level in the batch, find the fewest box pushes that put every
-box on a goal, or -1 when that cannot be done.
+For every level in the batch, find the fewest box pushes that put
+every box on a goal, or -1 when that cannot be done.
 
-Method: breadth-first search over pushes.  A state is the set of box
-cells plus the player's walkable area (the player position is
-normalised to the lowest cell of the area it can reach without pushing,
-so states that differ only in where the player stands inside one area
-are the same state).  Breadth-first order makes the first solved state
-found optimal in pushes.
+Method: A* search over pushes.  A state is the set of box cells plus
+the player's walkable area (the player position is normalised to the
+lowest cell of the area it can reach without pushing, so states that
+differ only in where the player stands inside one area are the same
+state).  The heuristic is a lower bound on the pushes still needed,
+built from push-distance tables: for every goal, the exact number of
+pushes a lone box would need to reach that goal from every cell
+(reverse pull BFS, ignoring the other boxes and the player's
+position).  The heuristic is the minimum-cost assignment of distinct
+goals to boxes under those tables (boxes are interchangeable, goals
+are not); with a single box, or very many goals, it is the sum of
+each box's distance to its nearest goal.  Both forms are admissible
+and consistent, the assignment bound is infinite exactly when no
+box-to-goal matching exists (a strong deadlock test), and A* popping
+the first goal state therefore gives the exact minimum pushes.
 
-Boards are bitboards: cell (r, c) is bit r * C + c of a Python int, so
-a whole set of cells fits in one integer and neighbourhood operations
-are shifts and masks.  The player's walkable area is a bitboard flood
-fill, cached per (boxes, start cell), and computed only when a state
-is reached for expansion, not for every successor generated.
+Boards are bitboards: cell (r, c) is bit r * C + c of a Python int,
+and the distance tables are built by bitboard-parallel layered BFS
+(the predecessor formula is the reverse of one push).  The player's
+walkable area is a bitboard flood fill, computed once per (boxes,
+area) and cached for every cell of the area.  Heuristic values
+depend only on the box cells and are cached per box layout.
 
-Pruning, both sound (they never remove a state that could be solved):
+Pruning, all sound (they never remove a state that could be solved):
 - static dead squares: a box on a cell from which no goal can be
-  reached by any sequence of pushes (found by reverse pull
-  reachability from the goals) can never be solved;
+  reached by any sequence of pushes can never be solved;
+- the assignment bound: a box layout with no feasible box-to-goal
+  assignment can never be solved;
 - 2x2 freeze blocks: a 2x2 block of only walls and boxes never moves
   again, so if one of its boxes is not on a goal the state is dead.
 """
 
 import os
-from collections import deque
+from heapq import heappush, heappop
+
+BIG = 1 << 30
 
 
 def solve_level(R, C, rows):
@@ -55,7 +68,9 @@ def solve_level(R, C, rows):
 
     if boxes == 0:
         return 0
-    if boxes.bit_count() > goals.bit_count():
+    nbox = boxes.bit_count()
+    ngoal = goals.bit_count()
+    if nbox > ngoal:
         return -1
     if boxes & ~goals == 0:
         return 0
@@ -71,29 +86,52 @@ def solve_level(R, C, rows):
         col_last |= 1 << (r * C + C - 1)
     not_first = board & ~col_first
     not_last = board & ~col_last
+    nf = not_first
+    nl = not_last
 
-    # Static dead squares: reverse pull reachability from the goals.
-    # A box on a live cell can be pushed, through live cells, to a goal.
-    # The predecessors of the live set for one push are the cells one
-    # step behind a live cell whose own far side (where the player
-    # stood) is free of walls.
-    live = goals
-    while True:
-        pred = (((live & not_first) >> 1) & ((free & not_last) << 1)) | \
-               (((live & not_last) << 1) & ((free & not_first) >> 1)) | \
+    def pull_pred(live):
+        # Cells from which one push moves a box into the live set:
+        # the box stands one step behind a live cell and the player
+        # one step further behind, on a free cell.
+        return (((live & nf) >> 1) & ((free & nl) << 1)) | \
+               (((live & nl) << 1) & ((free & nf) >> 1)) | \
                ((live >> C) & ((free << C) & board)) | \
                (((live << C) & board) & (free >> C))
-        pred &= free & ~live
+
+    # Layered reverse pull BFS from all goals at once: dist_any[x] is
+    # the fewest pushes a lone box needs from x to its nearest goal,
+    # and the unreached free cells are the static dead squares.
+    dist_any = [BIG] * n
+    goal_cells = []
+    m = goals
+    while m:
+        lsb = m & -m
+        m ^= lsb
+        goal_cells.append(lsb.bit_length() - 1)
+    for g in goal_cells:
+        dist_any[g] = 0
+    seen = goals
+    frontier = goals
+    depth = 0
+    while frontier:
+        pred = pull_pred(frontier) & free & ~seen
         if not pred:
             break
-        live |= pred
-    dead = free & ~live
+        depth += 1
+        mm = pred
+        while mm:
+            lsb = mm & -mm
+            mm ^= lsb
+            dist_any[lsb.bit_length() - 1] = depth
+        seen |= pred
+        frontier = pred
+    dead = free & ~seen
     if boxes & dead:
         return -1
 
-    # For every cell, the pushes of a box on it as
-    # (stand bit, destination bit, destination index); both cells must
-    # exist on the board.
+    # Per-cell push options for a box on x, as (stand bit, destination
+    # bit, destination index); the stand cell is where the player must
+    # be, on the far side of the box from the destination.
     pushes = []
     for x in range(n):
         c = x % C
@@ -105,6 +143,77 @@ def solve_level(R, C, rows):
             opts.append((1 << (x - C), 1 << (x + C), x + C))   # push south
             opts.append((1 << (x + C), 1 << (x - C), x - C))   # push north
         pushes.append(opts)
+
+    # Per-goal push-distance tables, only when the assignment bound
+    # will be used (2+ boxes and a manageable number of goals).
+    use_matching = 2 <= nbox and ngoal <= 12
+    dist = None
+    if use_matching:
+        dist = []
+        for g in goal_cells:
+            dg = [BIG] * n
+            dg[g] = 0
+            gseen = 1 << g
+            gfront = gseen
+            gdepth = 0
+            while gfront:
+                pred = pull_pred(gfront) & free & ~gseen
+                if not pred:
+                    break
+                gdepth += 1
+                mm = pred
+                while mm:
+                    lsb = mm & -mm
+                    mm ^= lsb
+                    dg[lsb.bit_length() - 1] = gdepth
+                gseen |= pred
+                gfront = pred
+            dist.append(dg)
+
+    # Heuristic values, cached per box layout.
+    full = (1 << nbox) - 1
+    h_cache = {}
+
+    def hval(bxs):
+        v = h_cache.get(bxs)
+        if v is not None:
+            return v
+        cells = []
+        mm = bxs
+        while mm:
+            lsb = mm & -mm
+            mm ^= lsb
+            cells.append(lsb.bit_length() - 1)
+        if use_matching:
+            dp = [0] + [BIG] * full
+            for dg in dist:
+                ndp = dp[:]
+                for mask in range(full + 1):
+                    base = dp[mask]
+                    if base == BIG:
+                        continue
+                    avail = full & ~mask
+                    while avail:
+                        lsb = avail & -avail
+                        avail ^= lsb
+                        d = dg[cells[lsb.bit_length() - 1]]
+                        if d != BIG:
+                            nm = mask | lsb
+                            nv = base + d
+                            if nv < ndp[nm]:
+                                ndp[nm] = nv
+                dp = ndp
+            v = dp[full]
+        else:
+            v = 0
+            for x in cells:
+                d = dist_any[x]
+                if d == BIG:
+                    v = BIG
+                    break
+                v += d
+        h_cache[bxs] = v
+        return v
 
     # 2x2 blocks, and for each cell the blocks that contain it.
     blocks = []
@@ -122,47 +231,57 @@ def solve_level(R, C, rows):
         if mask & ~solid0 == 0 and mask & boxes & ~goals:
             return -1           # a frozen 2x2 block holds a box off goal
 
-    reach_cache = {}
+    # Walkable-area cache: (boxes, cell) -> area bitboard, registered
+    # for every cell of the area the first time it is computed.
+    region_cache = {}
 
-    def reach(start_bit, blocked, boxes_key):
-        # The walkable area of the player from start_bit; cached.
-        key = (boxes_key, start_bit)
-        region = reach_cache.get(key)
-        if region is not None:
-            return region
-        open_cells = board & ~blocked
-        nf = not_first
-        nl = not_last
-        region = start_bit
+    def region(bxs, cell):
+        key = (bxs << 8) | cell
+        reg = region_cache.get(key)
+        if reg is not None:
+            return reg
+        open_cells = board & ~(walls | bxs)
+        reg = 1 << cell
         while True:
-            grown = (region | ((region & nl) << 1) |
-                     ((region & nf) >> 1) | (region >> C) |
-                     ((region << C) & board)) & open_cells
-            if grown == region:
+            grown = (reg | ((reg & nl) << 1) |
+                     ((reg & nf) >> 1) | (reg >> C) |
+                     ((reg << C) & board)) & open_cells
+            if grown == reg:
                 break
-            region = grown
-        reach_cache[key] = region
-        return region
+            reg = grown
+        mm = reg
+        while mm:
+            lsb = mm & -mm
+            mm ^= lsb
+            region_cache[(bxs << 8) | (lsb.bit_length() - 1)] = reg
+        return reg
 
-    # Breadth-first search.  The queue holds (boxes, player cell); the
-    # player's walkable area is only worked out when a state is popped,
-    # and states that turn out to share boxes and area are skipped then
-    # (pops happen in push order, so the first pop of an area is the
-    # cheapest).  This keeps the expensive flood fill at one per state
-    # instead of one per generated successor.
-    start_bit = 1 << player
-    seen = {(boxes, start_bit)}
-    expanded = set()
-    queue = deque()
-    queue.append((boxes, start_bit, 0))
-    while queue:
-        bxs, pbit, depth = queue.popleft()
-        rch = reach(pbit, walls | bxs, bxs)
-        rep = rch & -rch
-        if (bxs, rep) in expanded:
+    h0 = hval(boxes)
+    if h0 >= BIG:
+        return -1
+
+    # A*.  Heap entries are (f, -g, boxes, player cell); among equal f
+    # the deeper state (larger g) pops first, which dives toward the
+    # goal along the heuristic gradient.  A state is closed the first
+    # time it is popped: with a consistent heuristic that pop has the
+    # smallest g for the state, and the first goal state popped is
+    # optimal.
+    heap = [(h0, 0, boxes, player)]
+    closed = {}
+    push = heappush
+    pop = heappop
+    while heap:
+        f, negg, bxs, pcell = pop(heap)
+        g = -negg
+        reg = region(bxs, pcell)
+        rep = (reg & -reg).bit_length() - 1
+        key = (bxs << 8) | rep
+        if closed.get(key, BIG) <= g:
             continue
-        expanded.add((bxs, rep))
-        nd = depth + 1
+        closed[key] = g
+        if bxs & ~goals == 0:
+            return g
+        ng = g + 1
         solid = walls | bxs
         m = bxs
         while m:
@@ -170,25 +289,23 @@ def solve_level(R, C, rows):
             m ^= lsb
             x = lsb.bit_length() - 1
             for stand, dest, dest_i in pushes[x]:
-                if not stand & rch:
+                if not stand & reg:
                     continue            # player cannot stand there
                 if dest & solid or dest & dead:
                     continue            # destination blocked or hopeless
-                new_boxes = (bxs ^ lsb) | dest
-                if new_boxes & ~goals == 0:
-                    return nd
-                nsolid = walls | new_boxes
-                ok = True
-                for mask in cell_blocks[dest_i]:
-                    if mask & ~nsolid == 0 and mask & new_boxes & ~goals:
-                        ok = False      # this push froze a 2x2 block
+                nb = (bxs ^ lsb) | dest
+                nsolid = walls | nb
+                frozen = False
+                for bmask in cell_blocks[dest_i]:
+                    if bmask & ~nsolid == 0 and bmask & nb & ~goals:
+                        frozen = True   # this push froze a 2x2 block
                         break
-                if not ok:
+                if frozen:
                     continue
-                key = (new_boxes, lsb)
-                if key not in seen:
-                    seen.add(key)
-                    queue.append((new_boxes, lsb, nd))
+                hv = hval(nb)
+                if hv >= BIG:
+                    continue
+                push(heap, (ng + hv, -ng, nb, x))
     return -1
 
 
