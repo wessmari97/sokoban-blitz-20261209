@@ -17,7 +17,11 @@ are not); with a single box, or very many goals, it is the sum of
 each box's distance to its nearest goal.  Both forms are admissible
 and consistent, the assignment bound is infinite exactly when no
 box-to-goal matching exists (a strong deadlock test), and A* popping
-the first goal state therefore gives the exact minimum pushes.
+the first goal state therefore gives the exact minimum pushes.  The
+assignment is evaluated by a subset DP that runs in place (box
+subsets ordered by decreasing popcount, so one goal's pass never
+overwrites a value it still has to read), and for two boxes by a
+direct cheapest-distinct-pair formula -- same values, less work.
 
 Boards are bitboards: cell (r, c) is bit r * C + c of a Python int,
 and the distance tables are built by bitboard-parallel layered BFS
@@ -172,6 +176,11 @@ def solve_level(R, C, rows):
 
     # Heuristic values, cached per box layout.
     full = (1 << nbox) - 1
+    # Subset masks ordered by decreasing popcount: the assignment DP
+    # below then runs in place, one goal at a time (a transition adds
+    # one box bit, so within one goal's pass it writes only to masks
+    # of one higher popcount, which have already been read).
+    masks_desc = sorted(range(full + 1), key=lambda mm: -mm.bit_count())
     h_cache = {}
 
     def hval(bxs):
@@ -184,11 +193,29 @@ def solve_level(R, C, rows):
             lsb = mm & -mm
             mm ^= lsb
             cells.append(lsb.bit_length() - 1)
-        if use_matching:
-            dp = [0] + [BIG] * full
+        if use_matching and nbox == 2:
+            # Direct formula: cheapest pair of distinct goals.
+            c0, c1 = cells
+            d0 = [dg[c0] for dg in dist]
+            d1 = [dg[c1] for dg in dist]
+            m0 = min(d0)
+            m1 = min(d1)
+            if m0 >= BIG or m1 >= BIG:
+                v = BIG
+            elif d0.index(m0) != d1.index(m1):
+                v = m0 + m1
+            else:
+                a = d0.index(m0)
+                s0 = min(x for i, x in enumerate(d0) if i != a)
+                s1 = min(x for i, x in enumerate(d1) if i != a)
+                v = min(m0 + s1, s0 + m1)
+                if v > BIG:
+                    v = BIG
+        elif use_matching:
+            dp = [BIG] * (full + 1)
+            dp[0] = 0
             for dg in dist:
-                ndp = dp[:]
-                for mask in range(full + 1):
+                for mask in masks_desc:
                     base = dp[mask]
                     if base == BIG:
                         continue
@@ -198,11 +225,10 @@ def solve_level(R, C, rows):
                         avail ^= lsb
                         d = dg[cells[lsb.bit_length() - 1]]
                         if d != BIG:
-                            nm = mask | lsb
                             nv = base + d
-                            if nv < ndp[nm]:
-                                ndp[nm] = nv
-                dp = ndp
+                            nm = mask | lsb
+                            if nv < dp[nm]:
+                                dp[nm] = nv
             v = dp[full]
         else:
             v = 0
